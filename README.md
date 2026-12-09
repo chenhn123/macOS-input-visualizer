@@ -7,7 +7,10 @@ Port of Win32InputVisualizer.
 
     xcode-select --install     # once, for the Swift compiler
     make
-    ./input-visualizer [--fullscreen] [--no-hud]
+    ./input-visualizer [--fullscreen] [--no-hud] [--version]
+
+The version (`appVersion` at the top of `main.swift`) is shown in the
+window title and the HUD header.
 
 ## Keys
 

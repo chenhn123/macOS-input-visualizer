@@ -2,6 +2,8 @@
 // AppKit + Core Graphics port of Win32InputVisualizer.
 import Cocoa
 
+let appVersion = "1.0.0"   // bump on each release
+
 enum Source: Int { case mouse = 0, touch, pen }
 enum PenMode { case nib, barrel, eraser }
 
@@ -422,7 +424,7 @@ final class CanvasView: NSView {
         let white = rgb(248, 250, 252), muted = rgb(148, 163, 184)
         panel(ctx, CGRect(x: 12, y: 12, width: min(600, w - 24),
                           height: 82 + 16 * CGFloat(log.count)))
-        text("macOS Input Visualizer  \(Int(w))x\(Int(h))", 24, 20, white, size: 13)
+        text("macOS Input Visualizer v\(appVersion)  \(Int(w))x\(Int(h))", 24, 20, white, size: 13)
         text("Strokes: \(done.count + active.count)   Events  Mouse: \(counts[0])  Touch: \(counts[1])  Pen: \(counts[2])",
              24, 42, white)
         text("F full screen | H/Tab HUD | P points | G grid | T labels | Cmd+Z undo | C clear",
@@ -451,6 +453,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 // MARK: launch
+
+if CommandLine.arguments.contains("--version") {
+    print("macOS Input Visualizer \(appVersion)")
+    exit(0)
+}
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
@@ -481,7 +488,7 @@ app.mainMenu = mainMenu
 let window = NSWindow(contentRect: view.frame,
                       styleMask: [.titled, .closable, .miniaturizable, .resizable],
                       backing: .buffered, defer: false)
-window.title = "macOS Input Visualizer (Touch/Mouse/Pen)"
+window.title = "macOS Input Visualizer v\(appVersion) (Touch/Mouse/Pen)"
 window.contentView = view
 window.collectionBehavior = [.fullScreenPrimary]
 window.acceptsMouseMovedEvents = true
