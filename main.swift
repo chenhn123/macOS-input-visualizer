@@ -93,7 +93,9 @@ final class CanvasView: NSView {
     var live: [Int: Live] = [:]
     var log: [(Source, String)] = []
     var counts = [0, 0, 0]
-    var touchKeys: [Int: Int] = [:]   // NSTouch identity -> key
+    struct TouchSlot { let identity: NSObjectProtocol; let key: Int }
+    var touchSlots: [TouchSlot] = []  // NSTouch identity -> contact key (matched with isEqual)
+    var touchSeen: [Int: TimeInterval] = [:]   // contact key -> time of last touch event
     var nextTouchKey = 1000
     var touchSeq = 0
 
@@ -126,7 +128,23 @@ final class CanvasView: NSView {
 
     override func viewDidMoveToWindow() {
         window?.acceptsMouseMovedEvents = true
+        NotificationCenter.default.removeObserver(self)
+        guard let w = window else { return }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowLostFocus),
+            name: NSWindow.didResignKeyNotification, object: w)
     }
+
+    /// Ends every contact. End events can be missed on focus loss, so do it by hand.
+    func endAllContacts() {
+        for key in Array(active.keys) { finish(key, canceled: false) }
+        live.removeAll()
+        touchSlots.removeAll()
+        touchSeen.removeAll()
+        needsDisplay = true
+    }
+
+    @objc func windowLostFocus() { endAllContacts() }
 
     // MARK: stroke bookkeeping
 
@@ -158,9 +176,16 @@ final class CanvasView: NSView {
     // MARK: mouse and pen
 
     func pointer(_ e: NSEvent) {
+        expireStaleTouches(e.timestamp)
         let isPen = e.subtype == .tabletPoint
         let source: Source = isPen ? .pen : .mouse
         let key = isPen ? penKey : mouseKey
+        // Some drivers send the pen-up without the tablet subtype; close the pen stroke then.
+        if !isPen, active[penKey] != nil,
+           e.type == .leftMouseUp || e.type == .rightMouseUp || e.type == .otherMouseUp {
+            finish(penKey, canceled: false)
+            live.removeValue(forKey: penKey)
+        }
         let loc = convert(e.locationInWindow, from: nil)
         var sample = Sample(x: loc.x, y: loc.y)
 
@@ -221,18 +246,23 @@ final class CanvasView: NSView {
 
     override func mouseExited(with e: NSEvent) {
         if active[mouseKey] == nil { live.removeValue(forKey: mouseKey) }
+        // A finger lifted outside the window sends its end event elsewhere,
+        // so drop the touches here or their circles stay on screen.
+        dropAllTouches()
         needsDisplay = true
     }
 
     override func tabletProximity(with e: NSEvent) {
         penEraser = e.pointingDeviceType == .eraser
         if !e.isEnteringProximity {
-            if active[penKey] == nil { live.removeValue(forKey: penKey) }
+            finish(penKey, canceled: false)   // no-op when no stroke is active
+            live.removeValue(forKey: penKey)
             needsDisplay = true
         }
     }
 
     override func scrollWheel(with e: NSEvent) {
+        expireStaleTouches(e.timestamp)
         let loc = convert(e.locationInWindow, from: nil)
         record(.mouse, "SCROLL", Sample(x: loc.x, y: loc.y),
                String(format: "dx=%.2f dy=%.2f%@", e.scrollingDeltaX, e.scrollingDeltaY,
@@ -242,22 +272,59 @@ final class CanvasView: NSView {
 
     // MARK: trackpad touches
 
+    func slotIndex(_ identity: NSObjectProtocol) -> Int? {
+        touchSlots.firstIndex { $0.identity.isEqual(identity) }
+    }
+
+    /// Ends one touch contact: closes its stroke and removes its circle.
+    func dropTouch(_ key: Int, canceled: Bool = false) {
+        finish(key, canceled: canceled)
+        live.removeValue(forKey: key)
+        touchSeen.removeValue(forKey: key)
+        touchSlots.removeAll { $0.key == key }
+    }
+
+    func dropAllTouches() {
+        let keys = Set(touchSlots.map { $0.key }).union(live.keys.filter { $0 >= 1000 })
+        for key in keys { dropTouch(key) }
+    }
+
+    /// A finger lifted while the cursor was elsewhere never reports its end. If no touch
+    /// event has mentioned a contact for a while and other input is arriving, it is gone.
+    func expireStaleTouches(_ now: TimeInterval) {
+        for slot in touchSlots where now - (touchSeen[slot.key] ?? 0) > 1.5 {
+            dropTouch(slot.key)
+        }
+    }
+
     func handleTouches(_ e: NSEvent) {
-        for t in e.touches(matching: .any, in: self) {
-            let id = t.identity.hash
+        let now = e.timestamp
+        for t in e.touches(matching: .any, in: nil) {
             let phase = t.phase
+            let known = slotIndex(t.identity)
+            if let i = known, phase != .ended, phase != .cancelled {
+                touchSeen[touchSlots[i].key] = now      // also for stationary fingers
+            }
             guard phase == .began || phase == .moved || phase == .ended || phase == .cancelled
             else { continue }
+            if known == nil && (phase == .ended || phase == .cancelled) { continue }
+
+            // An identity can be reused; a new "began" means the old contact is over.
+            if phase == .began, let i = known { dropTouch(touchSlots[i].key) }
 
             var color = 0
-            if phase == .began || touchKeys[id] == nil {
-                touchKeys[id] = nextTouchKey
+            let key: Int
+            if let i = slotIndex(t.identity) {
+                key = touchSlots[i].key
+            } else {
+                key = nextTouchKey
                 nextTouchKey += 1
+                touchSlots.append(TouchSlot(identity: t.identity, key: key))
                 color = touchSeq
                 touchSeq += 1
             }
-            guard let key = touchKeys[id] else { continue }
             if let old = live[key] { color = old.color }
+            touchSeen[key] = now
 
             // The trackpad is mapped onto the whole window.
             let sample = Sample(x: t.normalizedPosition.x * bounds.width,
@@ -273,12 +340,16 @@ final class CanvasView: NSView {
                 live[key] = l
             default:
                 if phase == .ended { append(key, l) }
-                finish(key, canceled: phase == .cancelled)
-                live.removeValue(forKey: key)
-                touchKeys.removeValue(forKey: id)
+                dropTouch(key, canceled: phase == .cancelled)
                 name = phase == .ended ? "TOUCH_END" : "TOUCH_CANCEL"
             }
             record(.touch, name, sample, "slot=\(color)")
+        }
+
+        // Drop touches the trackpad no longer reports, in case an end event was missed.
+        let present = e.touches(matching: .touching, in: nil)
+        for slot in touchSlots where !present.contains(where: { $0.identity.isEqual(slot.identity) }) {
+            dropTouch(slot.key)
         }
         needsDisplay = true
     }
